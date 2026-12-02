@@ -9,6 +9,7 @@ A responsive research operations app for managing researcher profiles, publicati
 - Journal and conference records, including dates, deadlines, location, and website.
 - Submission queue with review status and decision notes.
 - Crossref search and import for public scholarly metadata.
+- URL based metadata extraction from HTTPS pages and APIs at Crossref, OpenAlex, arXiv, ACL Anthology, PMLR, and DBLP. The importer reads titles, authors, publication year, DOI, venue, abstract, and available conference name, dates, location, and website fields. It rejects other hosts and redirects and limits fetched pages to 2 MB.
 - Regex extraction for DOI identifiers, email addresses, and publication years.
 - Pandas and NumPy reports for year, research area, author contribution, and conference activity.
 - Responsive dashboard with animated navigation and reduced-motion support.
