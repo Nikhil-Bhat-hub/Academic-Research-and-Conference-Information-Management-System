@@ -2,14 +2,19 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import html
 import io
+import json
 import os
 import re
 import sqlite3
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime, timedelta
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlparse
+from xml.etree import ElementTree
 
 import httpx
 import numpy as np
@@ -122,6 +127,60 @@ class SubmissionIn(BaseModel):
     status: Literal["Draft","Submitted","Under Review","Revision Requested","Accepted","Rejected","Withdrawn"] = "Draft"
     review_due: str = ""
     decision_note: str = ""
+
+class SourceImportIn(BaseModel):
+    url: str = Field(min_length=12, max_length=1000)
+
+ALLOWED_SOURCE_HOSTS = {
+    "api.crossref.org", "api.openalex.org", "arxiv.org", "export.arxiv.org",
+    "aclanthology.org", "www.aclanthology.org", "proceedings.mlr.press",
+    "dblp.org", "www.dblp.org",
+}
+
+class ScholarlyPageParser(HTMLParser):
+    """Read citation tags and JSON-LD from allowlisted scholarly pages."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.meta: dict[str, list[str]] = {}
+        self.title_parts: list[str] = []
+        self.in_title = False
+        self.jsonld_parts: list[str] = []
+        self.in_jsonld = False
+        self.jsonld: list[object] = []
+        self.canonical = ""
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "meta":
+            key = (attrs.get("name") or attrs.get("property") or attrs.get("itemprop") or "").lower()
+            value = (attrs.get("content") or "").strip()
+            if key and value:
+                self.meta.setdefault(key, []).append(value)
+        elif tag == "link" and "canonical" in (attrs.get("rel") or "").lower():
+            self.canonical = attrs.get("href", "")
+        elif tag == "title":
+            self.in_title = True
+        elif tag == "script" and "ld+json" in (attrs.get("type") or "").lower():
+            self.in_jsonld = True
+            self.jsonld_parts = []
+
+    def handle_endtag(self, tag):
+        if tag == "title":
+            self.in_title = False
+        elif tag == "script" and self.in_jsonld:
+            raw = "".join(self.jsonld_parts).strip()
+            if raw:
+                try:
+                    self.jsonld.append(json.loads(raw))
+                except (ValueError, TypeError):
+                    pass
+            self.in_jsonld = False
+
+    def handle_data(self, data):
+        if self.in_title:
+            self.title_parts.append(data)
+        if self.in_jsonld:
+            self.jsonld_parts.append(data)
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
@@ -252,6 +311,176 @@ async def crossref(query:str=Query(min_length=3,max_length=120)):
 
 @app.post("/api/import/crossref")
 def import_crossref(body:PublicationIn): return add_publication(body)
+
+def _pick_meta(parser: ScholarlyPageParser, *keys: str) -> str:
+    for key in keys:
+        values = parser.meta.get(key.lower()) or []
+        if values and values[0].strip():
+            return values[0].strip()
+    return ""
+
+def _walk_jsonld(value):
+    if isinstance(value, dict):
+        yield value
+        graph = value.get("@graph")
+        if isinstance(graph, list):
+            for child in graph:
+                yield from _walk_jsonld(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _walk_jsonld(child)
+
+def _date_year(value):
+    if isinstance(value, int) and 1900 <= value <= 2100:
+        return value
+    match = YEAR_RE.search(str(value or ""))
+    return int(match.group(0)) if match else None
+
+def _record_from_crossref(item, source_url):
+    title = (item.get("title") or [""])[0]
+    authors = [" ".join(part for part in (a.get("given", ""), a.get("family", "")) if part).strip()
+               for a in item.get("author", [])]
+    authors = [a for a in authors if a]
+    year = (((item.get("published") or item.get("issued") or {}).get("date-parts") or [[None]])[0][0])
+    event = item.get("event") or {}
+    if isinstance(event, str):
+        event = {"name": event}
+    if not isinstance(event, dict):
+        event = {}
+    conference_name = (event.get("name") or item.get("event-name") or "")
+    return {
+        "title": title, "authors": authors, "year": _date_year(year),
+        "doi": normalize_doi(item.get("DOI")),
+        "venue": (item.get("container-title") or item.get("publisher") or [""])[0] if isinstance(item.get("container-title") or item.get("publisher") or [""], list) else (item.get("publisher") or ""),
+        "abstract": re.sub(r"<[^>]+>", " ", html.unescape(item.get("abstract", ""))).strip(),
+        "source_url": source_url,
+        "conference": {"name": conference_name, "acronym": event.get("acronym", ""),
+            "location": event.get("location") or item.get("event-place") or "",
+            "start_date": str(event.get("start" ) or item.get("event-start") or "")[:10],
+            "end_date": str(event.get("end") or item.get("event-end") or "")[:10],
+            "deadline": "", "website": ""},
+    }
+
+def _record_from_openalex(item, source_url):
+    primary = item.get("primary_location") or {}
+    source = primary.get("source") or {}
+    authors = [((a.get("author") or {}).get("display_name", "")).strip() for a in item.get("authorships", [])]
+    return {"title": item.get("title") or "", "authors": [a for a in authors if a],
+        "year": _date_year(item.get("publication_year")), "doi": normalize_doi(item.get("doi")),
+        "venue": source.get("display_name") or "", "abstract": "",
+        "source_url": source_url,
+        "conference": {"name": "", "acronym": "", "location": "", "start_date": "", "end_date": "", "deadline": "", "website": ""}}
+
+def _record_from_html(text, source_url):
+    parser = ScholarlyPageParser()
+    parser.feed(text[:2_000_000])
+    title = _pick_meta(parser, "citation_title", "dc.title", "dcterms.title", "og:title", "title")
+    if not title:
+        title = " ".join(" ".join(parser.title_parts).split())
+    authors = []
+    for key in ("citation_author", "dc.creator", "dcterms.creator", "author"):
+        authors.extend(parser.meta.get(key, []))
+    venue = _pick_meta(parser, "citation_journal_title", "citation_conference_title", "citation_conference", "publication_venue", "prism.publicationname")
+    year = _date_year(_pick_meta(parser, "citation_publication_date", "citation_date", "dc.date", "dcterms.issued", "date"))
+    doi = normalize_doi(_pick_meta(parser, "citation_doi", "dc.identifier", "prism.doi", "doi"))
+    abstract = _pick_meta(parser, "citation_abstract", "dc.description", "description", "og:description")
+    conference_name = _pick_meta(parser, "citation_conference_title", "citation_conference", "conference_name", "event.name")
+    conference = {"name": conference_name, "acronym": _pick_meta(parser, "citation_conference_abbrev", "conference_acronym"),
+        "location": _pick_meta(parser, "citation_conference_location", "conference_location", "event.location"),
+        "start_date": _pick_meta(parser, "citation_conference_start_date", "conference_start_date", "event.startdate")[:10],
+        "end_date": _pick_meta(parser, "citation_conference_end_date", "conference_end_date", "event.enddate")[:10],
+        "deadline": _pick_meta(parser, "citation_conference_submission_deadline", "conference_deadline"), "website": ""}
+    for node in (node for document in parser.jsonld for node in _walk_jsonld(document)):
+        types = node.get("@type", [])
+        if isinstance(types, str):
+            types = [types]
+        if any(t.lower() in {"event", "conferenceevent"} for t in types):
+            conference["name"] = conference["name"] or node.get("name", "")
+            conference["start_date"] = conference["start_date"] or str(node.get("startDate", ""))[:10]
+            conference["end_date"] = conference["end_date"] or str(node.get("endDate", ""))[:10]
+            location = node.get("location") or {}
+            if isinstance(location, dict):
+                conference["location"] = conference["location"] or location.get("name", "")
+        if not title:
+            title = node.get("headline") or node.get("name") or title
+        if not abstract:
+            abstract = node.get("description") or abstract
+        if not authors and node.get("author"):
+            raw_authors = node["author"] if isinstance(node["author"], list) else [node["author"]]
+            authors.extend(a.get("name", "") if isinstance(a, dict) else str(a) for a in raw_authors)
+        year = year or _date_year(node.get("datePublished"))
+        doi = doi or normalize_doi(node.get("identifier"))
+    source = source_url
+    if not doi:
+        match = DOI_RE.search(text[:2_000_000])
+        doi = normalize_doi(match.group(0)) if match else None
+    return {"title": title, "authors": list(dict.fromkeys(a.strip() for a in authors if a.strip())),
+        "year": year, "doi": doi, "venue": venue or conference_name, "abstract": abstract,
+        "source_url": source, "conference": conference}
+
+@app.post("/api/extract/source")
+async def extract_source(body: SourceImportIn):
+    parsed = urlparse(body.url.strip())
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if parsed.scheme != "https" or host not in ALLOWED_SOURCE_HOSTS or parsed.username or parsed.password or parsed.port not in (None, 443):
+        raise HTTPException(400, "Use an HTTPS page from Crossref, OpenAlex, arXiv, ACL Anthology, PMLR, or DBLP.")
+    target = body.url.strip()
+    try:
+        async with httpx.AsyncClient(timeout=18, follow_redirects=False, trust_env=False,
+                headers={"User-Agent": "ResearchAtlas/1.0 (academic metadata import)", "Accept": "application/json, application/atom+xml, text/html, application/xml;q=0.9, */*;q=0.5"}) as client:
+            async with client.stream("GET", target) as response:
+                if response.is_redirect:
+                    raise HTTPException(400, "This source redirected. Paste its final HTTPS academic page URL.")
+                response.raise_for_status()
+                if int(response.headers.get("content-length", "0") or 0) > 2_000_000:
+                    raise HTTPException(413, "Academic source pages must be under 2 MB.")
+                chunks, size = [], 0
+                async for chunk in response.aiter_bytes():
+                    size += len(chunk)
+                    if size > 2_000_000:
+                        raise HTTPException(413, "Academic source pages must be under 2 MB.")
+                    chunks.append(chunk)
+                content = b"".join(chunks)
+                content_type = response.headers.get("content-type", "").lower()
+                encoding = response.encoding or "utf-8"
+    except HTTPException:
+        raise
+    except (httpx.HTTPError, UnicodeError, ValueError) as e:
+        raise HTTPException(502, "The academic source could not be fetched. Check the URL or try again.") from e
+    text = content.decode(encoding, errors="replace")
+    try:
+        if "json" in content_type or host in {"api.crossref.org", "api.openalex.org"}:
+            payload = json.loads(text)
+            if host == "api.crossref.org":
+                message = payload.get("message", {})
+                item = (message.get("items") or [{}])[0] if isinstance(message.get("items"), list) else message
+                record = _record_from_crossref(item, target)
+            else:
+                item = payload.get("results", [{}])[0] if isinstance(payload.get("results"), list) else payload
+                record = _record_from_openalex(item, target)
+        elif "xml" in content_type or host in {"arxiv.org", "export.arxiv.org"}:
+            root = ElementTree.fromstring(text)
+            ns = {"a": "http://www.w3.org/2005/Atom"}
+            entry = root.find("a:entry", ns) or root
+            authors = [n.text.strip() for n in entry.findall("a:author/a:name", ns) if n.text]
+            title = " ".join((entry.findtext("a:title", default="", namespaces=ns)).split())
+            published = entry.findtext("a:published", default="", namespaces=ns)
+            summary = " ".join((entry.findtext("a:summary", default="", namespaces=ns)).split())
+            doi = normalize_doi(entry.findtext("a:doi", default="", namespaces=ns))
+            if not doi:
+                doi = normalize_doi(" ".join(n.text or "" for n in entry.findall("a:link", ns) if n.attrib.get("title", "").lower() == "doi"))
+            journal = entry.findtext("a:journal_ref", default="", namespaces=ns)
+            record = {"title": title, "authors": authors, "year": _date_year(published), "doi": doi,
+                "venue": journal, "abstract": summary, "source_url": target,
+                "conference": {"name": "", "acronym": "", "location": "", "start_date": "", "end_date": "", "deadline": "", "website": ""}}
+        else:
+            record = _record_from_html(text, target)
+    except (ValueError, TypeError, KeyError, ElementTree.ParseError) as e:
+        raise HTTPException(422, "The page is permitted but its academic metadata could not be parsed.") from e
+    record["source"] = host
+    if not record.get("title"):
+        raise HTTPException(422, "No publication title was found. Try a publication landing page with citation metadata.")
+    return record
 
 @app.get("/api/extract")
 def extract_patterns(text:str=Query(min_length=1,max_length=20000)):
