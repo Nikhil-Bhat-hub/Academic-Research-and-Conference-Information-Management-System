@@ -1,16 +1,18 @@
-# Meridian Banking
+# Research Atlas — Academic Research Management
 
-A small, full-stack banking operations demo built from the Banking Transaction and Financial Analysis System brief. It pairs a FastAPI backend and SQLite ledger with a single responsive HTML/CSS/JavaScript interface.
+A responsive research operations app for managing researcher profiles, publications, authorship, journals, conferences, paper submissions, and review decisions. It combines searchable catalogue workflows with publication trend analysis and public Crossref metadata lookup.
 
 ## Features
 
-- Customer profiles, checking/savings/business accounts, and searchable transaction history.
-- Atomic deposits, withdrawals, and transfers with account status, balance, amount, and duplicate-reference validation.
-- Per-account CSV statements with a running balance.
-- Pandas and NumPy daily/monthly/yearly transaction summaries.
-- Review alerts for transactions at or above $10,000 and rapid activity (6 transactions in 10 minutes).
-- A public-data panel that reads the latest available US 2-year and 10-year Treasury constant-maturity yields from FRED's public CSV download.
-- Seeded example customers and transactions on first startup so the dashboard is populated immediately.
+- Researcher profiles and publication author records.
+- Publication catalogue with DOI and title/year duplicate detection.
+- Journal and conference records, including dates, deadlines, location, and website.
+- Submission queue with review status and decision notes.
+- Crossref search and import for public scholarly metadata.
+- Regex extraction for DOI identifiers, email addresses, and publication years.
+- Pandas and NumPy reports for year, research area, author contribution, and conference activity.
+- Responsive dashboard with animated navigation and reduced-motion support.
+- Seeded synthetic examples for first launch.
 
 ## Run locally
 
@@ -21,18 +23,18 @@ pip install -r requirements.txt
 uvicorn main:app --reload
 ```
 
-Open http://127.0.0.1:8000. The app uses `data/banking.db` by default. Set `BANKING_DB_PATH` to use a different SQLite file.
+Open http://127.0.0.1:8000. SQLite is stored in `data/research.db`; set `RESEARCH_DB_PATH` to use another path.
 
-## Deploy on Render
+## Render
 
 - Runtime: Python
-- Build command: `pip install -r requirements.txt`
-- Start command: `uvicorn main:app --host 0.0.0.0 --port $PORT`
-- Health check path: `/api/health`
+- Build: `pip install -r requirements.txt`
+- Start: `uvicorn main:app --host 0.0.0.0 --port $PORT`
+- Health check: `/api/health`
 
-The demo uses SQLite and its local filesystem. A free web service does not provide durable disk storage, so treat its records as demo data that can reset during a redeploy. Use managed Postgres or a persistent disk before using the app for records that must be retained.
+The free service uses local SQLite storage and may reset records during redeploys. Use managed Postgres or persistent storage for records that must be retained.
 
-## Important scope
+## Scope
 
-This is an educational demo with synthetic example people and balances. It is not connected to a bank, card network, or payment rail; it has no authentication or authorization layer and must not be used with real customer information or funds. Suspicious-transaction rules are illustrative review signals, not a compliance determination.
+Educational research-management demo with synthetic sample profiles. Crossref is used for publicly available scholarly metadata. The app does not manage peer review confidentially and has no authentication; do not upload confidential submissions or reviewer information.
 
