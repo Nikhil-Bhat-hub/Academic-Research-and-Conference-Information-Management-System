@@ -458,7 +458,7 @@ async def extract_source(body: SourceImportIn):
             else:
                 item = payload.get("results", [{}])[0] if isinstance(payload.get("results"), list) else payload
                 record = _record_from_openalex(item, target)
-        elif "xml" in content_type or host in {"arxiv.org", "export.arxiv.org"}:
+        elif "xml" in content_type or "atom" in content_type:
             root = ElementTree.fromstring(text)
             ns = {"a": "http://www.w3.org/2005/Atom"}
             entry = root.find("a:entry", ns) or root
