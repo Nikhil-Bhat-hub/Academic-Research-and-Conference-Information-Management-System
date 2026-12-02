@@ -4,13 +4,10 @@ import asyncio
 import csv
 import io
 import os
-import secrets
+import re
 import sqlite3
-import threading
-from collections import deque
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Literal
 
@@ -20,637 +17,271 @@ import pandas as pd
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, field_validator, model_validator
-
+from pydantic import BaseModel, Field, field_validator
 
 ROOT = Path(__file__).resolve().parent
-STATIC_DIR = ROOT / "static"
-DB_PATH = Path(os.getenv("BANKING_DB_PATH", str(ROOT / "data" / "banking.db")))
+STATIC = ROOT / "static"
+DB_PATH = Path(os.getenv("RESEARCH_DB_PATH", str(ROOT / "data" / "research.db")))
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-_db_lock = threading.RLock()
-_rates_lock = asyncio.Lock()
-_rates_cache: dict | None = None
-_rates_cached_at: datetime | None = None
-_recent_transactions: deque[dict] = deque(maxlen=24)
+DOI_RE = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Z0-9]+", re.I)
+EMAIL_RE = re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.I)
+YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
+_crossref_cache: dict[str, tuple[datetime, list[dict]]] = {}
+_crossref_lock = asyncio.Lock()
 
-RISK_LIMIT_CENTS = 1_000_000  # $10,000
-FRED_CSV_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS10,DGS2"
-
-
-def get_db() -> sqlite3.Connection:
-    connection = sqlite3.connect(DB_PATH, timeout=15, isolation_level=None)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
-    connection.execute("PRAGMA journal_mode = WAL")
-    return connection
-
+def connect():
+    db = sqlite3.connect(DB_PATH, timeout=20, isolation_level=None)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys=ON")
+    db.execute("PRAGMA journal_mode=WAL")
+    return db
 
 @contextmanager
 def db_session():
-    connection = get_db()
+    db = connect()
     try:
-        yield connection
+        yield db
     except Exception:
-        if connection.in_transaction:
-            connection.rollback()
+        if db.in_transaction:
+            db.rollback()
         raise
     finally:
-        connection.close()
+        db.close()
 
+def now():
+    return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
-def now_utc() -> datetime:
-    return datetime.now(UTC).replace(microsecond=0)
-
-
-def timestamp(value: datetime | None = None) -> str:
-    return (value or now_utc()).isoformat().replace("+00:00", "Z")
-
-
-def dollars_to_cents(value: Decimal | int | float | str) -> int:
-    amount = Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    return int(amount * 100)
-
-
-def money(cents: int | None) -> float:
-    return round((cents or 0) / 100, 2)
-
-
-def make_reference() -> str:
-    return f"TX-{now_utc():%y%m%d}-{secrets.token_hex(3).upper()}"
-
-
-def account_number(connection: sqlite3.Connection) -> str:
-    while True:
-        candidate = str(secrets.randbelow(9_000_000_000) + 1_000_000_000)
-        if not connection.execute("SELECT 1 FROM accounts WHERE account_number = ?", (candidate,)).fetchone():
-            return candidate
-
-
-def init_db() -> None:
-    with _db_lock, db_session() as connection:
-        connection.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS customers (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                customer_number TEXT NOT NULL UNIQUE,
-                full_name TEXT NOT NULL,
-                email TEXT NOT NULL COLLATE NOCASE UNIQUE,
-                phone TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS accounts (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                account_number TEXT NOT NULL UNIQUE,
-                customer_id INTEGER NOT NULL REFERENCES customers(id),
-                account_type TEXT NOT NULL CHECK (account_type IN ('checking', 'savings', 'business')),
-                balance_cents INTEGER NOT NULL DEFAULT 0 CHECK (balance_cents >= 0),
-                status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'frozen', 'closed')),
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS transactions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                transaction_type TEXT NOT NULL CHECK (transaction_type IN ('deposit', 'withdrawal', 'transfer')),
-                source_account_id INTEGER REFERENCES accounts(id),
-                destination_account_id INTEGER REFERENCES accounts(id),
-                amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
-                reference TEXT NOT NULL UNIQUE,
-                memo TEXT NOT NULL DEFAULT '',
-                created_at TEXT NOT NULL,
-                risk_status TEXT NOT NULL DEFAULT 'clear' CHECK (risk_status IN ('clear', 'flagged', 'reviewed')),
-                risk_reason TEXT NOT NULL DEFAULT ''
-            );
-            CREATE INDEX IF NOT EXISTS idx_transactions_created ON transactions(created_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_transactions_source ON transactions(source_account_id, created_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_transactions_destination ON transactions(destination_account_id, created_at DESC);
-            """
-        )
-        if connection.execute("SELECT COUNT(*) FROM customers").fetchone()[0] > 0:
+def init_db():
+    with db_session() as db:
+        db.executescript("""
+        CREATE TABLE IF NOT EXISTS researchers(id INTEGER PRIMARY KEY, full_name TEXT NOT NULL, email TEXT UNIQUE NOT NULL, affiliation TEXT NOT NULL DEFAULT '', research_area TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS journals(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, issn TEXT NOT NULL DEFAULT '', publisher TEXT NOT NULL DEFAULT '');
+        CREATE TABLE IF NOT EXISTS conferences(id INTEGER PRIMARY KEY, name TEXT NOT NULL, acronym TEXT NOT NULL DEFAULT '', research_area TEXT NOT NULL DEFAULT '', location TEXT NOT NULL DEFAULT '', start_date TEXT NOT NULL DEFAULT '', end_date TEXT NOT NULL DEFAULT '', deadline TEXT NOT NULL DEFAULT '', website TEXT NOT NULL DEFAULT '');
+        CREATE TABLE IF NOT EXISTS publications(id INTEGER PRIMARY KEY, title TEXT NOT NULL, doi TEXT UNIQUE, year INTEGER NOT NULL, research_area TEXT NOT NULL DEFAULT 'General', venue TEXT NOT NULL DEFAULT '', journal_id INTEGER REFERENCES journals(id), abstract TEXT NOT NULL DEFAULT '', source_url TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS publication_authors(publication_id INTEGER NOT NULL REFERENCES publications(id) ON DELETE CASCADE, researcher_id INTEGER NOT NULL REFERENCES researchers(id), author_order INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(publication_id,researcher_id));
+        CREATE TABLE IF NOT EXISTS submissions(id INTEGER PRIMARY KEY, publication_id INTEGER NOT NULL REFERENCES publications(id) ON DELETE CASCADE, conference_id INTEGER NOT NULL REFERENCES conferences(id), status TEXT NOT NULL DEFAULT 'Draft', submitted_at TEXT, review_due TEXT NOT NULL DEFAULT '', decision_note TEXT NOT NULL DEFAULT '', UNIQUE(publication_id,conference_id));
+        CREATE INDEX IF NOT EXISTS pub_year_idx ON publications(year);
+        CREATE INDEX IF NOT EXISTS submission_status_idx ON submissions(status);
+        """)
+        if db.execute("SELECT COUNT(*) FROM researchers").fetchone()[0]:
             return
-        seed_customers = [
-            ("Maya Chen", "maya.chen@example.test", "+1 (212) 555-0182"),
-            ("Theo Bennett", "theo.bennett@example.test", "+1 (212) 555-0134"),
-            ("Amina Yusuf", "amina.yusuf@example.test", "+1 (212) 555-0196"),
-            ("Luca Moretti", "luca.moretti@example.test", "+1 (212) 555-0117"),
-            ("Nina Brooks", "nina.brooks@example.test", "+1 (212) 555-0163"),
-            ("Elliot Park", "elliot.park@example.test", "+1 (212) 555-0151"),
-        ]
-        customer_ids: list[int] = []
-        for index, (name, email, phone) in enumerate(seed_customers, start=1):
-            cursor = connection.execute(
-                "INSERT INTO customers(customer_number, full_name, email, phone, created_at) VALUES (?, ?, ?, ?, ?)",
-                (f"CUS-{index:05d}", name, email, phone, timestamp(now_utc() - timedelta(days=250 - index * 12))),
-            )
-            customer_ids.append(cursor.lastrowid)
+        researchers=[("Asha Rao","asha.rao@example.test","Centre for AI Research","Machine Learning"),("Milan Shah","milan.shah@example.test","Institute for Data Science","Natural Language Processing"),("Leena Iyer","leena.iyer@example.test","Centre for AI Research","Responsible AI"),("Omar Khan","omar.khan@example.test","Open Systems Lab","Computer Vision"),("Nora Das","nora.das@example.test","Institute for Data Science","Machine Learning")]
+        ids=[]
+        for name,email,aff,area in researchers:
+            ids.append(db.execute("INSERT INTO researchers(full_name,email,affiliation,research_area,created_at) VALUES(?,?,?,?,?)",(name,email,aff,area,now())).lastrowid)
+        confs=[("International Conference on Learning Representations","ICLR","Machine Learning","Singapore","2027-04-24","2027-04-28","2026-09-25","https://iclr.cc"),("Conference on Empirical Methods in Natural Language Processing","EMNLP","Natural Language Processing","Budapest","2027-11-07","2027-11-11","2027-06-05","https://aclweb.org"),("ACM Conference on Fairness, Accountability, and Transparency","FAccT","Responsible AI","Amsterdam","2027-06-01","2027-06-04","2027-01-12","https://facctconference.org"),("Computer Vision and Pattern Recognition","CVPR","Computer Vision","Denver","2027-06-19","2027-06-25","2027-01-15","https://cvpr.thecvf.com")]
+        conf_ids=[]
+        for c in confs:
+            conf_ids.append(db.execute("INSERT INTO conferences(name,acronym,research_area,location,start_date,end_date,deadline,website) VALUES(?,?,?,?,?,?,?,?)",c).lastrowid)
+        journals=[("Journal of Machine Learning Research","1532-4435","Microtome Publishing"),("Nature Machine Intelligence","2522-5839","Springer Nature"),("Transactions of the ACL","2307-387X","Association for Computational Linguistics")]
+        journal_ids=[db.execute("INSERT INTO journals(name,issn,publisher) VALUES(?,?,?)",j).lastrowid for j in journals]
+        pubs=[("Reliable Learning under Distribution Shift",2025,"Machine Learning","Journal of Machine Learning Research",journal_ids[0],"A study of robust evaluation and adaptation under changing data distributions.","10.5555/rel.2025.041",[ids[0],ids[4]]),("Measuring Calibration in Language Models",2024,"Natural Language Processing","Transactions of the ACL",journal_ids[2],"We study confidence estimation and calibration in large language models.","10.5555/cal.2024.018",[ids[1],ids[0]]),("A Practical Framework for Auditing Vision Systems",2025,"Responsible AI","Nature Machine Intelligence",journal_ids[1],"A reproducible audit framework for deployed computer vision systems.","10.5555/audit.2025.109",[ids[2],ids[3]]),("Sparse Attention for Long-Context Reasoning",2023,"Natural Language Processing","Transactions of the ACL",journal_ids[2],"An efficient attention mechanism for long-document reasoning.","10.5555/sparse.2023.022",[ids[1],ids[4]]),("Self-Supervised Visual Representation Learning",2022,"Computer Vision","Nature Machine Intelligence",journal_ids[1],"An empirical comparison of self-supervised visual learning objectives.","10.5555/visual.2022.073",[ids[3],ids[0]]),("Open Benchmarks for Responsible AI",2026,"Responsible AI","Journal of Machine Learning Research",journal_ids[0],"A shared benchmark suite for evaluating responsible AI methods.","10.5555/bench.2026.005",[ids[2],ids[4]])]
+        pub_ids=[]
+        for title,year,area,venue,jid,abstract,doi,authors in pubs:
+            pid=db.execute("INSERT INTO publications(title,doi,year,research_area,venue,journal_id,abstract,source_url,created_at) VALUES(?,?,?,?,?,?,?,?,?)",(title,doi,year,area,venue,jid,abstract,"https://doi.org/"+doi,now())).lastrowid
+            pub_ids.append(pid)
+            for order,rid in enumerate(authors): db.execute("INSERT INTO publication_authors VALUES(?,?,?)",(pid,rid,order))
+        for p,c,status,submitted,due,note in [(0,0,"Under Review","2026-12-01","2027-01-15","Awaiting reviewer assignment"),(1,1,"Revision Requested","2026-11-22","2026-12-20","Clarify evaluation protocol"),(2,2,"Accepted","2026-11-10","2027-01-10","Camera-ready due soon"),(3,1,"Draft",None,"2027-06-05","Submission in preparation"),(4,3,"Rejected","2026-10-18","","Consider alternate venue"),(5,0,"Submitted","2026-11-29","2027-02-01","Awaiting initial screening")]:
+            db.execute("INSERT INTO submissions(publication_id,conference_id,status,submitted_at,review_due,decision_note) VALUES(?,?,?,?,?,?)",(pub_ids[p],conf_ids[c],status,submitted,due,note))
 
-        seed_accounts = [
-            ("1000002387", customer_ids[0], "checking", 2760032),
-            ("1000008541", customer_ids[1], "savings", 5021018),
-            ("1000024176", customer_ids[2], "business", 3140578),
-            ("1000062194", customer_ids[3], "checking", 1288436),
-            ("1000080052", customer_ids[4], "savings", 2060050),
-            ("1000096648", customer_ids[5], "checking", 1875524),
-            ("1000035872", customer_ids[0], "savings", 3418900),
-        ]
-        account_ids: list[int] = []
-        for number, customer_id, kind, balance in seed_accounts:
-            cursor = connection.execute(
-                "INSERT INTO accounts(account_number, customer_id, account_type, balance_cents, created_at) VALUES (?, ?, ?, ?, ?)",
-                (number, customer_id, kind, balance, timestamp(now_utc() - timedelta(days=180))),
-            )
-            account_ids.append(cursor.lastrowid)
-
-        samples = [
-            ("deposit", None, account_ids[0], 82500, "Payroll · Northstar Design", 1),
-            ("withdrawal", account_ids[1], None, 12000, "Corner Market", 2),
-            ("transfer", account_ids[0], account_ids[2], 45000, "Monthly rent", 3),
-            ("deposit", None, account_ids[3], 245000, "Freelance invoice", 4),
-            ("withdrawal", account_ids[4], None, 3899, "Blue Bottle Coffee", 5),
-            ("transfer", account_ids[2], account_ids[1], 92500, "Equipment reimbursement", 6),
-            ("deposit", None, account_ids[5], 146500, "Client payment", 7),
-            ("withdrawal", account_ids[0], None, 7210, "Juniper Grocery", 8),
-            ("transfer", account_ids[3], account_ids[4], 18750, "Shared utilities", 9),
-            ("deposit", None, account_ids[1], 320000, "Quarterly bonus", 10),
-            ("withdrawal", account_ids[5], None, 2849, "Metro Transit", 11),
-            ("transfer", account_ids[4], account_ids[0], 27500, "Dinner split", 12),
-            ("deposit", None, account_ids[2], 1280000, "Commercial settlement", 13),
-        ]
-        for index, (kind, source, destination, cents, memo, days_ago) in enumerate(samples, start=1):
-            created = now_utc() - timedelta(days=days_ago, hours=(index * 3) % 18, minutes=index * 7)
-            risk = "flagged" if cents >= RISK_LIMIT_CENTS else "clear"
-            reason = "Large transaction — review required" if risk == "flagged" else ""
-            connection.execute(
-                """INSERT INTO transactions(transaction_type, source_account_id, destination_account_id,
-                   amount_cents, reference, memo, created_at, risk_status, risk_reason)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (kind, source, destination, cents, f"TX-DEMO-{index:04d}", memo, timestamp(created), risk, reason),
-            )
-
-        # A short, synthetic sequence gives the risk view a realistic velocity example.
-        for index in range(6):
-            created = now_utc() - timedelta(minutes=9 - index)
-            cursor = connection.execute(
-                """INSERT INTO transactions(transaction_type, source_account_id, destination_account_id,
-                   amount_cents, reference, memo, created_at) VALUES ('withdrawal', ?, NULL, ?, ?, ?, ?)""",
-                (account_ids[5], 7500 + index * 100, f"TX-DEMO-R{index:03d}", "Repeated card withdrawal", timestamp(created)),
-            )
-            if index == 5:
-                connection.execute(
-                    "UPDATE transactions SET risk_status = 'flagged', risk_reason = ? WHERE id = ?",
-                    ("High velocity — 6 transactions in 10 minutes", cursor.lastrowid),
-                )
-
-
-class CustomerInput(BaseModel):
-    full_name: str = Field(min_length=2, max_length=90)
-    email: str = Field(min_length=6, max_length=120)
-    phone: str = Field(min_length=7, max_length=32)
-
+class ResearcherIn(BaseModel):
+    full_name: str = Field(min_length=2,max_length=100)
+    email: str = Field(min_length=6,max_length=140)
+    affiliation: str = Field(default="",max_length=160)
+    research_area: str = Field(default="",max_length=100)
     @field_validator("email")
     @classmethod
-    def valid_email(cls, value: str) -> str:
-        value = value.strip().lower()
-        if value.count("@") != 1 or "." not in value.rsplit("@", 1)[-1]:
-            raise ValueError("Enter a valid email address")
-        return value
+    def valid_email(cls,v):
+        v=v.strip().lower()
+        if not EMAIL_RE.fullmatch(v): raise ValueError("Enter a valid email")
+        return v
 
-    @field_validator("full_name", "phone")
-    @classmethod
-    def clean_text(cls, value: str) -> str:
-        return " ".join(value.split())
+class PublicationIn(BaseModel):
+    title: str = Field(min_length=4,max_length=300)
+    authors: list[str] = Field(min_length=1,max_length=20)
+    doi: str | None = None
+    year: int = Field(ge=1900,le=2100)
+    research_area: str = Field(default="General",max_length=100)
+    venue: str = Field(default="",max_length=180)
+    abstract: str = Field(default="",max_length=5000)
+    source_url: str = Field(default="",max_length=500)
 
+class ConferenceIn(BaseModel):
+    name: str = Field(min_length=3,max_length=220)
+    acronym: str = Field(default="",max_length=30)
+    research_area: str = Field(default="General",max_length=100)
+    location: str = Field(default="",max_length=120)
+    start_date: str = ""
+    end_date: str = ""
+    deadline: str = ""
+    website: str = ""
 
-class AccountInput(BaseModel):
-    customer_id: int = Field(gt=0)
-    account_type: Literal["checking", "savings", "business"]
-    opening_balance: Decimal = Field(default=Decimal("0"), ge=0, max_digits=12, decimal_places=2)
-    account_number: str | None = Field(default=None, pattern=r"^[0-9]{10}$")
-
-
-class TransactionInput(BaseModel):
-    transaction_type: Literal["deposit", "withdrawal", "transfer"]
-    source_account_id: int | None = None
-    destination_account_id: int | None = None
-    amount: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
-    reference: str | None = Field(default=None, pattern=r"^[A-Za-z0-9-]{6,32}$")
-    memo: str = Field(default="", max_length=140)
-
-    @model_validator(mode="after")
-    def correct_accounts(self) -> "TransactionInput":
-        if self.transaction_type == "deposit":
-            if self.destination_account_id is None:
-                raise ValueError("Choose the account receiving the deposit")
-            if self.source_account_id is not None:
-                raise ValueError("A deposit cannot have a source account")
-        elif self.transaction_type == "withdrawal":
-            if self.source_account_id is None:
-                raise ValueError("Choose the account for the withdrawal")
-            if self.destination_account_id is not None:
-                raise ValueError("A withdrawal cannot have a destination account")
-        else:
-            if self.source_account_id is None or self.destination_account_id is None:
-                raise ValueError("Choose both accounts for the transfer")
-            if self.source_account_id == self.destination_account_id:
-                raise ValueError("A transfer needs two different accounts")
-        if self.memo:
-            self.memo = " ".join(self.memo.split())
-        return self
-
-
-def account_dict(row: sqlite3.Row) -> dict:
-    item = dict(row)
-    item["balance"] = money(item.pop("balance_cents"))
-    return item
-
-
-def transaction_dict(row: sqlite3.Row) -> dict:
-    item = dict(row)
-    item["amount"] = money(item.pop("amount_cents"))
-    return item
-
-
-def record_transaction(
-    connection: sqlite3.Connection,
-    kind: str,
-    source_id: int | None,
-    destination_id: int | None,
-    cents: int,
-    reference: str,
-    memo: str,
-) -> sqlite3.Row:
-    created = timestamp()
-    reason = "Large transaction — review required" if cents >= RISK_LIMIT_CENTS else ""
-    risk = "flagged" if reason else "clear"
-    cursor = connection.execute(
-        """INSERT INTO transactions(transaction_type, source_account_id, destination_account_id,
-           amount_cents, reference, memo, created_at, risk_status, risk_reason)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (kind, source_id, destination_id, cents, reference, memo, created, risk, reason),
-    )
-    involved = [account_id for account_id in (source_id, destination_id) if account_id]
-    since = timestamp(now_utc() - timedelta(minutes=10))
-    for account_id in involved:
-        count = connection.execute(
-            """SELECT COUNT(*) FROM transactions WHERE created_at >= ?
-               AND (source_account_id = ? OR destination_account_id = ?)""",
-            (since, account_id, account_id),
-        ).fetchone()[0]
-        if count >= 6:
-            risk = "flagged"
-            velocity_reason = f"High velocity — {count} transactions in 10 minutes"
-            connection.execute(
-                "UPDATE transactions SET risk_status = 'flagged', risk_reason = ? WHERE id = ? AND risk_status = 'clear'",
-                (velocity_reason, cursor.lastrowid),
-            )
-            break
-    row = connection.execute("SELECT * FROM transactions WHERE id = ?", (cursor.lastrowid,)).fetchone()
-    _recent_transactions.appendleft(transaction_dict(row))
-    return row
-
+class SubmissionIn(BaseModel):
+    publication_id: int
+    conference_id: int
+    status: Literal["Draft","Submitted","Under Review","Revision Requested","Accepted","Rejected","Withdrawn"] = "Draft"
+    review_due: str = ""
+    decision_note: str = ""
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
     yield
 
+app=FastAPI(title="Research Atlas",version="1.0.0",lifespan=lifespan)
+app.mount("/static",StaticFiles(directory=STATIC),name="static")
 
-app = FastAPI(title="Meridian Banking", version="1.0.0", lifespan=lifespan)
-app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
-
-
-@app.get("/", response_class=HTMLResponse)
-def home() -> HTMLResponse:
-    return HTMLResponse((STATIC_DIR / "index.html").read_text(encoding="utf-8"))
-
+@app.get("/",response_class=HTMLResponse)
+def home(): return HTMLResponse((STATIC/"index.html").read_text(encoding="utf-8"))
 
 @app.get("/api/health")
-def health() -> dict:
-    with db_session() as connection:
-        connection.execute("SELECT 1").fetchone()
-    return {"status": "ok"}
-
+def health():
+    with db_session() as db: db.execute("SELECT 1")
+    return {"status":"ok"}
 
 @app.get("/api/dashboard")
-def dashboard() -> dict:
-    with db_session() as connection:
-        totals = connection.execute(
-            """SELECT COUNT(*) AS account_count, COALESCE(SUM(balance_cents),0) AS balance_cents
-               FROM accounts WHERE status = 'active'"""
-        ).fetchone()
-        customer_count = connection.execute("SELECT COUNT(*) FROM customers").fetchone()[0]
-        tx_count = connection.execute(
-            "SELECT COUNT(*) FROM transactions WHERE created_at >= ?",
-            (timestamp(now_utc() - timedelta(days=30)),),
-        ).fetchone()[0]
-        alert_count = connection.execute("SELECT COUNT(*) FROM transactions WHERE risk_status = 'flagged'").fetchone()[0]
-        recent = connection.execute(
-            """SELECT t.*, COALESCE(c.full_name, 'External') AS customer_name,
-               COALESCE(src.account_number, dst.account_number, '—') AS account_number
-               FROM transactions t LEFT JOIN accounts src ON src.id=t.source_account_id
-               LEFT JOIN accounts dst ON dst.id=t.destination_account_id
-               LEFT JOIN customers c ON c.id=COALESCE(src.customer_id, dst.customer_id)
-               ORDER BY t.created_at DESC, t.id DESC LIMIT 8"""
-        ).fetchall()
-        transactions = [transaction_dict(row) | {"customer_name": row["customer_name"], "account_number": row["account_number"]} for row in recent]
-    return {
-        "total_balance": money(totals["balance_cents"]),
-        "account_count": totals["account_count"],
-        "customer_count": customer_count,
-        "transactions_30d": tx_count,
-        "open_alerts": alert_count,
-        "recent_transactions": transactions,
-    }
+def dashboard():
+    with db_session() as db:
+        return {"researchers":db.execute("SELECT COUNT(*) FROM researchers").fetchone()[0],"publications":db.execute("SELECT COUNT(*) FROM publications").fetchone()[0],"conferences":db.execute("SELECT COUNT(*) FROM conferences").fetchone()[0],"active_submissions":db.execute("SELECT COUNT(*) FROM submissions WHERE status IN ('Submitted','Under Review','Revision Requested')").fetchone()[0],"accepted":db.execute("SELECT COUNT(*) FROM submissions WHERE status='Accepted'").fetchone()[0],"recent":[dict(r) for r in db.execute("SELECT p.id,p.title,p.year,p.research_area,p.doi,s.status,c.acronym AS conference FROM publications p LEFT JOIN submissions s ON s.publication_id=p.id LEFT JOIN conferences c ON c.id=s.conference_id ORDER BY p.year DESC,p.id DESC LIMIT 6")]}
 
+@app.get("/api/researchers")
+def researchers(search:str=Query(default="",max_length=100)):
+    with db_session() as db:
+        rows=db.execute("SELECT r.*,COUNT(pa.publication_id) AS publication_count FROM researchers r LEFT JOIN publication_authors pa ON pa.researcher_id=r.id WHERE r.full_name LIKE ? OR r.email LIKE ? OR r.affiliation LIKE ? GROUP BY r.id ORDER BY r.full_name",(f"%{search}%",)*3).fetchall()
+    return {"items":[dict(r) for r in rows]}
 
-@app.get("/api/customers")
-def customers(search: str = Query(default="", max_length=80)) -> dict:
-    pattern = f"%{search.strip()}%"
-    with db_session() as connection:
-        rows = connection.execute(
-            """SELECT c.*, COUNT(a.id) AS account_count, COALESCE(SUM(a.balance_cents),0) AS balance_cents
-               FROM customers c LEFT JOIN accounts a ON a.customer_id=c.id
-               WHERE c.full_name LIKE ? OR c.customer_number LIKE ? OR c.email LIKE ?
-               GROUP BY c.id ORDER BY c.full_name""",
-            (pattern, pattern, pattern),
-        ).fetchall()
-    return {"items": [dict(row) | {"balance": money(row["balance_cents"])} for row in rows]}
+@app.post("/api/researchers",status_code=201)
+def add_researcher(body:ResearcherIn):
+    try:
+        with db_session() as db: cur=db.execute("INSERT INTO researchers(full_name,email,affiliation,research_area,created_at) VALUES(?,?,?,?,?)",(body.full_name.strip(),body.email,body.affiliation,body.research_area,now()))
+    except sqlite3.IntegrityError as e: raise HTTPException(409,"That researcher email already exists") from e
+    return {"id":cur.lastrowid,"status":"created"}
 
+def publication_query(db,where="",params=()):
+    return db.execute(f"""SELECT p.*,j.name AS journal,GROUP_CONCAT(r.full_name,'; ') AS authors,COUNT(s.id) AS submission_count
+        FROM publications p LEFT JOIN journals j ON j.id=p.journal_id
+        LEFT JOIN publication_authors pa ON pa.publication_id=p.id LEFT JOIN researchers r ON r.id=pa.researcher_id
+        LEFT JOIN submissions s ON s.publication_id=p.id {where} GROUP BY p.id ORDER BY p.year DESC,p.title""",params).fetchall()
 
-@app.post("/api/customers", status_code=201)
-def create_customer(body: CustomerInput) -> dict:
-    with db_session() as connection:
+@app.get("/api/publications")
+def publications(search:str=Query(default="",max_length=150),area:str=""):
+    filters=[];params=[]
+    if search: filters.append("(p.title LIKE ? OR p.doi LIKE ? OR r.full_name LIKE ? OR p.venue LIKE ?)");params += [f"%{search}%"]*4
+    if area: filters.append("p.research_area=?");params.append(area)
+    where="WHERE "+" AND ".join(filters) if filters else ""
+    with db_session() as db: rows=publication_query(db,where,params)
+    return {"items":[dict(r) for r in rows]}
+
+def normalize_doi(value):
+    if not value:return None
+    match=DOI_RE.search(value.strip())
+    return match.group(0).rstrip(".,;)").lower() if match else None
+
+@app.post("/api/publications",status_code=201)
+def add_publication(body:PublicationIn):
+    doi=normalize_doi(body.doi)
+    with db_session() as db:
+        if doi and db.execute("SELECT 1 FROM publications WHERE lower(doi)=?",(doi,)).fetchone():raise HTTPException(409,"Duplicate DOI: this publication is already in the catalogue")
+        existing=db.execute("SELECT 1 FROM publications WHERE lower(title)=lower(?) AND year=?",(body.title.strip(),body.year)).fetchone()
+        if existing:raise HTTPException(409,"Possible duplicate: a publication with this title and year already exists")
         try:
-            cursor = connection.execute(
-                "INSERT INTO customers(customer_number, full_name, email, phone, created_at) VALUES (?, ?, ?, ?, ?)",
-                (f"CUS-{secrets.token_hex(3).upper()}", body.full_name, body.email, body.phone, timestamp()),
-            )
-        except sqlite3.IntegrityError as error:
-            raise HTTPException(409, "A customer with this email already exists") from error
-        row = connection.execute("SELECT * FROM customers WHERE id = ?", (cursor.lastrowid,)).fetchone()
-    return dict(row)
+            db.execute("BEGIN IMMEDIATE")
+            pid=db.execute("INSERT INTO publications(title,doi,year,research_area,venue,abstract,source_url,created_at) VALUES(?,?,?,?,?,?,?,?)",(body.title.strip(),doi,body.year,body.research_area,body.venue,body.abstract,body.source_url,now())).lastrowid
+            for order,name in enumerate(body.authors):
+                name=name.strip()
+                if not name:continue
+                row=db.execute("SELECT id FROM researchers WHERE lower(full_name)=lower(?)",(name,)).fetchone()
+                rid=row["id"] if row else db.execute("INSERT INTO researchers(full_name,email,affiliation,research_area,created_at) VALUES(?,?,?,?,?)",(name,f"unlisted-{pid}-{order}@example.test","External author",body.research_area,now())).lastrowid
+                db.execute("INSERT OR IGNORE INTO publication_authors VALUES(?,?,?)",(pid,rid,order))
+            db.commit()
+        except sqlite3.IntegrityError as e:
+            db.rollback();raise HTTPException(409,"Duplicate publication record") from e
+    return {"id":pid,"doi":doi,"status":"created"}
 
+@app.get("/api/conferences")
+def conferences(search:str=""):
+    with db_session() as db:
+        rows=db.execute("SELECT c.*,COUNT(s.id) AS submission_count FROM conferences c LEFT JOIN submissions s ON s.conference_id=c.id WHERE c.name LIKE ? OR c.acronym LIKE ? OR c.research_area LIKE ? GROUP BY c.id ORDER BY c.start_date",(f"%{search}%",)*3).fetchall()
+    return {"items":[dict(r) for r in rows]}
 
-@app.get("/api/accounts")
-def accounts(search: str = Query(default="", max_length=80)) -> dict:
-    pattern = f"%{search.strip()}%"
-    with db_session() as connection:
-        rows = connection.execute(
-            """SELECT a.*, c.full_name, c.customer_number FROM accounts a JOIN customers c ON c.id=a.customer_id
-               WHERE a.account_number LIKE ? OR c.full_name LIKE ? OR a.account_type LIKE ?
-               ORDER BY c.full_name, a.account_type""",
-            (pattern, pattern, pattern),
-        ).fetchall()
-    return {"items": [account_dict(row) for row in rows]}
+@app.post("/api/conferences",status_code=201)
+def add_conference(body:ConferenceIn):
+    with db_session() as db: cur=db.execute("INSERT INTO conferences(name,acronym,research_area,location,start_date,end_date,deadline,website) VALUES(?,?,?,?,?,?,?,?)",tuple(body.model_dump().values()))
+    return {"id":cur.lastrowid,"status":"created"}
 
+@app.get("/api/submissions")
+def submissions(status:str="all"):
+    with db_session() as db:
+        q="SELECT s.*,p.title,p.doi,p.year,c.name AS conference,c.acronym,GROUP_CONCAT(r.full_name,'; ') AS authors FROM submissions s JOIN publications p ON p.id=s.publication_id JOIN conferences c ON c.id=s.conference_id LEFT JOIN publication_authors pa ON pa.publication_id=p.id LEFT JOIN researchers r ON r.id=pa.researcher_id"
+        params=()
+        if status!="all":q+=" WHERE s.status=?";params=(status,)
+        rows=db.execute(q+" GROUP BY s.id ORDER BY COALESCE(s.review_due,'9999-12-31')",params).fetchall()
+    return {"items":[dict(r) for r in rows]}
 
-@app.post("/api/accounts", status_code=201)
-def create_account(body: AccountInput) -> dict:
-    cents = dollars_to_cents(body.opening_balance)
-    with db_session() as connection:
-        if not connection.execute("SELECT 1 FROM customers WHERE id = ?", (body.customer_id,)).fetchone():
-            raise HTTPException(404, "Customer not found")
+@app.post("/api/submissions",status_code=201)
+def add_submission(body:SubmissionIn):
+    try:
+        with db_session() as db: cur=db.execute("INSERT INTO submissions(publication_id,conference_id,status,submitted_at,review_due,decision_note) VALUES(?,?,?,?,?,?)",(body.publication_id,body.conference_id,body.status,now() if body.status!="Draft" else None,body.review_due,body.decision_note))
+    except sqlite3.IntegrityError as e:raise HTTPException(409,"Submission already exists for this publication and conference") from e
+    return {"id":cur.lastrowid,"status":body.status}
+
+@app.patch("/api/submissions/{sid}")
+def update_submission(sid:int,status:Literal["Draft","Submitted","Under Review","Revision Requested","Accepted","Rejected","Withdrawn"],decision_note:str=""):
+    with db_session() as db:
+        cur=db.execute("UPDATE submissions SET status=?,decision_note=?,submitted_at=CASE WHEN ?='Submitted' AND submitted_at IS NULL THEN ? ELSE submitted_at END WHERE id=?",(status,decision_note,status,now(),sid))
+        if not cur.rowcount:raise HTTPException(404,"Submission not found")
+    return {"id":sid,"status":status}
+
+@app.get("/api/import/crossref")
+async def crossref(query:str=Query(min_length=3,max_length=120)):
+    key=query.strip().lower()
+    async with _crossref_lock:
+        if key in _crossref_cache and datetime.now(UTC)-_crossref_cache[key][0]<timedelta(minutes=15):return {"source":"Crossref","items":_crossref_cache[key][1]}
         try:
-            cursor = connection.execute(
-                """INSERT INTO accounts(account_number, customer_id, account_type, balance_cents, created_at)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (body.account_number or account_number(connection), body.customer_id, body.account_type, cents, timestamp()),
-            )
-        except sqlite3.IntegrityError as error:
-            raise HTTPException(409, "That account number is already in use") from error
-        row = connection.execute(
-            """SELECT a.*, c.full_name, c.customer_number FROM accounts a JOIN customers c ON c.id=a.customer_id WHERE a.id=?""",
-            (cursor.lastrowid,),
-        ).fetchone()
-    return account_dict(row)
+            async with httpx.AsyncClient(timeout=15,headers={"User-Agent":"ResearchAtlas/1.0 (academic demo)"}) as client:
+                response=await client.get("https://api.crossref.org/works",params={"query.bibliographic":query,"rows":8,"select":"DOI,title,author,published,container-title,URL,abstract"})
+                response.raise_for_status(); message=response.json()["message"]["items"]
+        except (httpx.HTTPError,ValueError,KeyError) as e:raise HTTPException(502,"Crossref is temporarily unavailable") from e
+        items=[]
+        for item in message:
+            titles=item.get("title") or [""]; authors=item.get("author") or []
+            year=((item.get("published") or {}).get("date-parts") or [[None]])[0][0]
+            items.append({"title":titles[0],"doi":normalize_doi(item.get("DOI")),"authors":[f"{a.get('given','')} {a.get('family','')}".strip() for a in authors],"year":year,"venue":(item.get("container-title") or [""])[0],"source_url":item.get("URL","")})
+        _crossref_cache[key]=(datetime.now(UTC),items)
+        return {"source":"Crossref","items":items}
 
+@app.post("/api/import/crossref")
+def import_crossref(body:PublicationIn): return add_publication(body)
 
-@app.get("/api/transactions")
-def transactions(
-    search: str = Query(default="", max_length=80),
-    transaction_type: Literal["all", "deposit", "withdrawal", "transfer"] = "all",
-    limit: int = Query(default=100, ge=1, le=500),
-) -> dict:
-    pattern = f"%{search.strip()}%"
-    where_type = "" if transaction_type == "all" else "AND t.transaction_type = ?"
-    params: list = [pattern, pattern, pattern]
-    if transaction_type != "all":
-        params.append(transaction_type)
-    params.append(limit)
-    with db_session() as connection:
-        rows = connection.execute(
-            f"""SELECT t.*, COALESCE(c.full_name, 'External') AS customer_name,
-               COALESCE(src.account_number, dst.account_number, '—') AS account_number
-               FROM transactions t LEFT JOIN accounts src ON src.id=t.source_account_id
-               LEFT JOIN accounts dst ON dst.id=t.destination_account_id
-               LEFT JOIN customers c ON c.id=COALESCE(src.customer_id, dst.customer_id)
-               WHERE (t.reference LIKE ? OR t.memo LIKE ? OR c.full_name LIKE ?) {where_type}
-               ORDER BY t.created_at DESC, t.id DESC LIMIT ?""",
-            params,
-        ).fetchall()
-    return {"items": [transaction_dict(row) | {"customer_name": row["customer_name"], "account_number": row["account_number"]} for row in rows]}
-
-
-@app.post("/api/transactions", status_code=201)
-def create_transaction(body: TransactionInput) -> dict:
-    cents = dollars_to_cents(body.amount)
-    if cents <= 0:
-        raise HTTPException(422, "Amount must be at least $0.01")
-    source_id = body.source_account_id
-    destination_id = body.destination_account_id
-    reference = (body.reference or make_reference()).upper()
-    with _db_lock, db_session() as connection:
-        try:
-            connection.execute("BEGIN IMMEDIATE")
-            ids = [account_id for account_id in (source_id, destination_id) if account_id]
-            found = {
-                row["id"]: row
-                for row in connection.execute(
-                    f"SELECT * FROM accounts WHERE id IN ({','.join('?' for _ in ids)})", ids
-                ).fetchall()
-            }
-            for account_id in ids:
-                if account_id not in found:
-                    raise HTTPException(404, "Account not found")
-                if found[account_id]["status"] != "active":
-                    raise HTTPException(409, "That account is not active")
-            if source_id and body.transaction_type in ("withdrawal", "transfer"):
-                if found[source_id]["balance_cents"] < cents:
-                    raise HTTPException(409, "Insufficient funds for this transaction")
-                connection.execute("UPDATE accounts SET balance_cents = balance_cents - ? WHERE id = ?", (cents, source_id))
-            if destination_id:
-                connection.execute("UPDATE accounts SET balance_cents = balance_cents + ? WHERE id = ?", (cents, destination_id))
-            row = record_transaction(connection, body.transaction_type, source_id, destination_id, cents, reference, body.memo)
-            connection.commit()
-        except HTTPException:
-            connection.rollback()
-            raise
-        except sqlite3.IntegrityError as error:
-            connection.rollback()
-            if "reference" in str(error).lower():
-                raise HTTPException(409, "That transaction reference has already been used") from error
-            raise HTTPException(409, "The transaction could not be completed") from error
-        except Exception:
-            connection.rollback()
-            raise
-    return transaction_dict(row)
-
-
-@app.get("/api/alerts")
-def alerts() -> dict:
-    with db_session() as connection:
-        rows = connection.execute(
-            """SELECT t.*, COALESCE(c.full_name, 'External') AS customer_name,
-               COALESCE(src.account_number, dst.account_number, '—') AS account_number
-               FROM transactions t LEFT JOIN accounts src ON src.id=t.source_account_id
-               LEFT JOIN accounts dst ON dst.id=t.destination_account_id
-               LEFT JOIN customers c ON c.id=COALESCE(src.customer_id, dst.customer_id)
-               WHERE t.risk_status='flagged' ORDER BY t.created_at DESC"""
-        ).fetchall()
-    return {"items": [transaction_dict(row) | {"customer_name": row["customer_name"], "account_number": row["account_number"]} for row in rows]}
-
-
-@app.post("/api/transactions/{transaction_id}/review")
-def review_transaction(transaction_id: int) -> dict:
-    with db_session() as connection:
-        cursor = connection.execute(
-            "UPDATE transactions SET risk_status='reviewed' WHERE id=? AND risk_status='flagged'", (transaction_id,)
-        )
-        if cursor.rowcount == 0:
-            raise HTTPException(404, "Open alert not found")
-    return {"status": "reviewed", "transaction_id": transaction_id}
-
+@app.get("/api/extract")
+def extract_patterns(text:str=Query(min_length=1,max_length=20000)):
+    return {"dois":sorted(set(normalize_doi(x) for x in DOI_RE.findall(text) if normalize_doi(x))),"emails":sorted(set(EMAIL_RE.findall(text))),"years":sorted(set(map(int,YEAR_RE.findall(text))))}
 
 @app.get("/api/reports")
-def reports(period: Literal["daily", "monthly", "yearly"] = "monthly") -> dict:
-    cutoff = now_utc() - timedelta(days={"daily": 35, "monthly": 390, "yearly": 1825}[period])
-    with db_session() as connection:
-        rows = connection.execute(
-            "SELECT transaction_type, amount_cents, created_at FROM transactions WHERE created_at >= ? ORDER BY created_at",
-            (timestamp(cutoff),),
-        ).fetchall()
-    frame = pd.DataFrame([dict(row) for row in rows])
-    if frame.empty:
-        frame = pd.DataFrame(columns=["transaction_type", "amount_cents", "created_at", "date"])
-    else:
-        frame["created_at"] = pd.to_datetime(frame["created_at"], utc=True)
-        if period == "daily":
-            frame["date"] = frame["created_at"].dt.strftime("%Y-%m-%d")
-        elif period == "monthly":
-            frame["date"] = frame["created_at"].dt.strftime("%Y-%m")
-        else:
-            frame["date"] = frame["created_at"].dt.strftime("%Y")
-    rows_out = []
-    for label, group in frame.groupby("date", sort=True):
-        deposits = group.loc[group["transaction_type"] == "deposit", "amount_cents"].to_numpy(dtype=np.int64)
-        withdrawals = group.loc[group["transaction_type"] == "withdrawal", "amount_cents"].to_numpy(dtype=np.int64)
-        transfers = group.loc[group["transaction_type"] == "transfer", "amount_cents"].to_numpy(dtype=np.int64)
-        rows_out.append({
-            "date": str(label),
-            "deposit_volume": money(int(np.sum(deposits))),
-            "withdrawal_volume": money(int(np.sum(withdrawals))),
-            "transfer_volume": money(int(np.sum(transfers))),
-            "transaction_count": int(group.shape[0]),
-        })
-    sums = {kind: int(frame.loc[frame["transaction_type"] == kind, "amount_cents"].sum()) if not frame.empty else 0
-            for kind in ("deposit", "withdrawal", "transfer")}
-    total = sum(sums.values())
-    return {
-        "period": period,
-        "transaction_count": int(len(frame)),
-        "deposit_volume": money(sums["deposit"]),
-        "withdrawal_volume": money(sums["withdrawal"]),
-        "transfer_volume": money(sums["transfer"]),
-        "average_transaction": money(int(np.mean(frame["amount_cents"].to_numpy(dtype=np.int64)))) if not frame.empty else 0,
-        "largest_transaction": money(int(np.max(frame["amount_cents"].to_numpy(dtype=np.int64)))) if not frame.empty else 0,
-        "records": rows_out,
-        "source": "Meridian demo ledger",
-        "currency": "USD",
-    }
+def reports():
+    with db_session() as db: pubs=[dict(r) for r in publication_query(db)]
+    frame=pd.DataFrame(pubs)
+    if frame.empty:return {"totals":{"publications":0,"researchers":0,"conferences":0},"by_year":[],"by_area":[],"by_author":[],"by_conference":[]}
+    frame["year"]=pd.to_numeric(frame["year"])
+    by_year=frame.groupby("year").size().reset_index(name="count").to_dict("records")
+    by_area=frame.groupby("research_area").size().sort_values(ascending=False).rename("count").reset_index().to_dict("records")
+    author_counts={}
+    for row in pubs:
+        for name in (row.get("authors") or "").split("; "):
+            if name:author_counts[name]=author_counts.get(name,0)+1
+    by_author=sorted([{"author":k,"count":v} for k,v in author_counts.items()],key=lambda x:(-x["count"],x["author"]))
+    with db_session() as db: by_conference=[dict(r) for r in db.execute("SELECT c.acronym AS conference,COUNT(s.id) AS submissions,SUM(s.status='Accepted') AS accepted FROM conferences c LEFT JOIN submissions s ON s.conference_id=c.id GROUP BY c.id ORDER BY submissions DESC")]
+    return {"totals":{"publications":len(frame),"researchers":int(sum(author_counts.values()) and frame["authors"].nunique()),"conferences":len(by_conference),"mean_year":float(np.mean(frame["year"].to_numpy()))},"by_year":by_year,"by_area":by_area,"by_author":by_author[:12],"by_conference":by_conference}
 
+@app.get("/api/reports/author/{researcher_id}")
+def author_report(researcher_id:int):
+    with db_session() as db:
+        author=db.execute("SELECT * FROM researchers WHERE id=?",(researcher_id,)).fetchone()
+        if not author:raise HTTPException(404,"Researcher not found")
+        rows=db.execute("SELECT p.title,p.doi,p.year,p.research_area,p.venue FROM publications p JOIN publication_authors pa ON pa.publication_id=p.id WHERE pa.researcher_id=? ORDER BY p.year DESC",(researcher_id,)).fetchall()
+    return {"researcher":dict(author),"publications":[dict(r) for r in rows],"count":len(rows)}
 
-@app.get("/api/statements/{account_id}")
-def statement(account_id: int, format: Literal["csv", "json"] = "csv"):
-    with db_session() as connection:
-        account = connection.execute(
-            "SELECT a.*, c.full_name FROM accounts a JOIN customers c ON c.id=a.customer_id WHERE a.id=?", (account_id,)
-        ).fetchone()
-        if not account:
-            raise HTTPException(404, "Account not found")
-        rows = connection.execute(
-            """SELECT * FROM transactions WHERE source_account_id=? OR destination_account_id=?
-               ORDER BY created_at, id""",
-            (account_id, account_id),
-        ).fetchall()
-    net_change = sum(
-        row["amount_cents"] if row["destination_account_id"] == account_id else -row["amount_cents"]
-        for row in rows
-    )
-    balance = account["balance_cents"] - net_change
-    statement_rows = []
-    for row in rows:
-        direction = "Credit" if row["destination_account_id"] == account_id else "Debit"
-        amount = money(row["amount_cents"])
-        balance += row["amount_cents"] if direction == "Credit" else -row["amount_cents"]
-        statement_rows.append({
-            "date": row["created_at"],
-            "reference": row["reference"],
-            "type": row["transaction_type"].title(),
-            "direction": direction,
-            "description": row["memo"],
-            "amount": amount,
-            "running_balance": money(balance),
-        })
-    if format == "json":
-        return {"account_number": account["account_number"], "customer_name": account["full_name"], "items": statement_rows}
-    buffer = io.StringIO()
-    writer = csv.DictWriter(buffer, fieldnames=["date", "reference", "type", "direction", "description", "amount", "running_balance"])
-    writer.writeheader()
-    writer.writerows(statement_rows)
-    filename = f"statement-{account['account_number']}.csv"
-    return StreamingResponse(iter([buffer.getvalue()]), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="{filename}"'})
-
-
-@app.get("/api/public-rates")
-async def public_rates() -> dict:
-    global _rates_cache, _rates_cached_at
-    async with _rates_lock:
-        if _rates_cache and _rates_cached_at and now_utc() - _rates_cached_at < timedelta(minutes=30):
-            return _rates_cache
-        try:
-            async with httpx.AsyncClient(timeout=8, follow_redirects=True) as client:
-                response = await client.get(FRED_CSV_URL, headers={"User-Agent": "MeridianBankingDemo/1.0"})
-                response.raise_for_status()
-            frame = pd.read_csv(io.StringIO(response.text), na_values=[".", "", "NA"])
-            frame = frame.dropna(subset=["DGS10", "DGS2"]).sort_values("observation_date")
-            if frame.empty:
-                raise ValueError("No recent yield data was published")
-            row = frame.iloc[-1]
-            _rates_cache = {
-                "available": True,
-                "as_of": str(row["observation_date"]),
-                "ten_year": float(row["DGS10"]),
-                "two_year": float(row["DGS2"]),
-                "source": "Federal Reserve Bank of St. Louis · FRED",
-                "source_url": "https://fred.stlouisfed.org/series/DGS10",
-                "two_year_source_url": "https://fred.stlouisfed.org/series/DGS2",
-            }
-            _rates_cached_at = now_utc()
-            return _rates_cache
-        except (httpx.HTTPError, ValueError, KeyError, pd.errors.ParserError) as error:
-            if _rates_cache:
-                return _rates_cache | {"stale": True}
-            return {
-                "available": False,
-                "as_of": None,
-                "ten_year": None,
-                "two_year": None,
-                "source": "Federal Reserve Bank of St. Louis · FRED",
-                "source_url": "https://fred.stlouisfed.org/series/DGS10",
-                "message": "Public market data is temporarily unavailable.",
-            }
-
-
-if __name__ == "__main__":
+if __name__=="__main__":
     import uvicorn
-
-    uvicorn.run("main:app", host="0.0.0.0", port=int(os.getenv("PORT", "8000")))
+    uvicorn.run("main:app",host="0.0.0.0",port=int(os.getenv("PORT","8000")))
 
